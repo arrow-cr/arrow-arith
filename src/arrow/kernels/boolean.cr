@@ -25,61 +25,128 @@ module Arrow
       end
 
       words = ValidityBitmap.words_for_bits(len)
-      val_buf = AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-      valid_buf = AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+      byte_len = words.to_i64 * 8_i64
+      val_buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: true)
+      valid_buf : AlignedBuffer? = nil
+      val_bm : ValidityBitmap? = nil
+      out_valid_bm : ValidityBitmap? = nil
 
-      if left.values.bit_offset == 0 && right.values.bit_offset == 0 &&
-         (l_valid.nil? || l_valid.bit_offset == 0) &&
-         (r_valid.nil? || r_valid.bit_offset == 0)
-        lv_w = left.values.buffer.as_ptr(UInt64)
-        rv_w = right.values.buffer.as_ptr(UInt64)
-        ln_w = l_valid.try(&.buffer.as_ptr(UInt64))
-        rn_w = r_valid.try(&.buffer.as_ptr(UInt64))
+      begin
+        valid_buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: true)
         out_val = val_buf.as_ptr(UInt64)
         out_valid = valid_buf.as_ptr(UInt64)
-
-        words.times do |w|
-          av = lv_w[w]
-          bv = rv_w[w]
-          an = ln_w ? ln_w[w] : UInt64::MAX
-          bn = rn_w ? rn_w[w] : UInt64::MAX
-
-          a_false = an & ~av
-          b_false = bn & ~bv
-          out_valid[w] = (an & bn) | a_false | b_false
-          out_val[w] = (an & av) & (bn & bv)
-        end
-
+        full_words = len >> 6
         rem = len & 63
-        if rem > 0
-          mask = (1_u64 << rem) - 1_u64
-          out_val[len >> 6] &= mask
-          out_valid[len >> 6] &= mask
-        end
-      else
-        # Arbitrary bit-offset fallback (sliced bitmaps)
-        vp = val_buf.data_ptr
-        np = valid_buf.data_ptr
-        len.times do |i|
-          an = left.valid?(i)
-          bn = right.valid?(i)
-          av = an && left.values.valid?(i)
-          bv = bn && right.values.valid?(i)
-          a_false = an && !av
-          b_false = bn && !bv
-          if (an && bn) || a_false || b_false
-            np[i >> 3] |= (1_u8 << (i & 7))
-            vp[i >> 3] |= (1_u8 << (i & 7)) if av && bv
+        all_valid = true
+
+        lv_buf = left.values.buffer
+        rv_buf = right.values.buffer
+        ln_buf = l_valid.try(&.buffer)
+        rn_buf = r_valid.try(&.buffer)
+
+        aligned_fast = left.values.bit_offset == 0 && right.values.bit_offset == 0 &&
+                       (l_valid.nil? || l_valid.bit_offset == 0) &&
+                       (r_valid.nil? || r_valid.bit_offset == 0) &&
+                       lv_buf.byte_length >= byte_len && rv_buf.byte_length >= byte_len &&
+                       (ln_buf.nil? || ln_buf.byte_length >= byte_len) &&
+                       (rn_buf.nil? || rn_buf.byte_length >= byte_len) &&
+                       (lv_buf.data_ptr.address & 7_u64) == 0_u64 &&
+                       (rv_buf.data_ptr.address & 7_u64) == 0_u64 &&
+                       (ln_buf.nil? || (ln_buf.data_ptr.address & 7_u64) == 0_u64) &&
+                       (rn_buf.nil? || (rn_buf.data_ptr.address & 7_u64) == 0_u64)
+
+        if aligned_fast
+          lv_w = lv_buf.as_ptr(UInt64)
+          rv_w = rv_buf.as_ptr(UInt64)
+          ln_w = ln_buf.try(&.as_ptr(UInt64))
+          rn_w = rn_buf.try(&.as_ptr(UInt64))
+
+          full_words.times do |w|
+            av = lv_w[w]
+            bv = rv_w[w]
+            an = ln_w ? ln_w[w] : UInt64::MAX
+            bn = rn_w ? rn_w[w] : UInt64::MAX
+
+            ov = (an & bn) | (an & ~av) | (bn & ~bv)
+            out_valid[w] = ov
+            out_val[w] = (an & av) & (bn & bv)
+            all_valid = false if ov != UInt64::MAX
+          end
+
+          if rem > 0
+            w = full_words
+            av = lv_w[w]
+            bv = rv_w[w]
+            an = ln_w ? ln_w[w] : UInt64::MAX
+            bn = rn_w ? rn_w[w] : UInt64::MAX
+            mask = (1_u64 << rem) - 1_u64
+            ov = ((an & bn) | (an & ~av) | (bn & ~bv)) & mask
+            out_valid[w] = ov
+            out_val[w] = ((an & av) & (bn & bv)) & mask
+            all_valid = false if ov != mask
+          end
+        else
+          # Word-wise safe fallback for arbitrary bit offsets or short buffers
+          lv_ptr = lv_buf.data_ptr
+          lv_len = lv_buf.byte_length
+          lv_off = left.values.bit_offset.to_i64
+          rv_ptr = rv_buf.data_ptr
+          rv_len = rv_buf.byte_length
+          rv_off = right.values.bit_offset.to_i64
+          ln_ptr = ln_buf.try(&.data_ptr)
+          ln_len = ln_buf ? ln_buf.byte_length : 0_i64
+          ln_off = l_valid ? l_valid.bit_offset.to_i64 : 0_i64
+          rn_ptr = rn_buf.try(&.data_ptr)
+          rn_len = rn_buf ? rn_buf.byte_length : 0_i64
+          rn_off = r_valid ? r_valid.bit_offset.to_i64 : 0_i64
+
+          full_words.times do |w|
+            bit_off = w.to_i64 << 6
+            av = ValidityBitmap.read_word_at(lv_ptr, lv_len, lv_off + bit_off)
+            bv = ValidityBitmap.read_word_at(rv_ptr, rv_len, rv_off + bit_off)
+            an = ln_ptr ? ValidityBitmap.read_word_at(ln_ptr, ln_len, ln_off + bit_off) : UInt64::MAX
+            bn = rn_ptr ? ValidityBitmap.read_word_at(rn_ptr, rn_len, rn_off + bit_off) : UInt64::MAX
+
+            ov = (an & bn) | (an & ~av) | (bn & ~bv)
+            out_valid[w] = ov
+            out_val[w] = (an & av) & (bn & bv)
+            all_valid = false if ov != UInt64::MAX
+          end
+
+          if rem > 0
+            bit_off = full_words.to_i64 << 6
+            av = ValidityBitmap.read_word_at(lv_ptr, lv_len, lv_off + bit_off)
+            bv = ValidityBitmap.read_word_at(rv_ptr, rv_len, rv_off + bit_off)
+            an = ln_ptr ? ValidityBitmap.read_word_at(ln_ptr, ln_len, ln_off + bit_off) : UInt64::MAX
+            bn = rn_ptr ? ValidityBitmap.read_word_at(rn_ptr, rn_len, rn_off + bit_off) : UInt64::MAX
+            mask = (1_u64 << rem) - 1_u64
+            ov = ((an & bn) | (an & ~av) | (bn & ~bv)) & mask
+            out_valid[full_words] = ov
+            out_val[full_words] = ((an & av) & (bn & bv)) & mask
+            all_valid = false if ov != mask
           end
         end
-      end
 
-      vb = ValidityBitmap.new(valid_buf, 0, len)
-      if vb.all_valid?
-        vb.release
-        BooleanArray.new(ValidityBitmap.new(val_buf, 0, len), nil, len)
-      else
-        BooleanArray.new(ValidityBitmap.new(val_buf, 0, len), vb, len)
+        if all_valid
+          valid_buf.release
+          valid_buf = nil
+        else
+          vb = valid_buf
+          valid_buf = nil
+          out_valid_bm = ValidityBitmap.new(vb, 0, len)
+        end
+
+        val_bm = ValidityBitmap.new(val_buf, 0, len)
+        BooleanArray.new(val_bm, out_valid_bm, len)
+      rescue ex
+        out_valid_bm.try(&.release)
+        valid_buf.try(&.release)
+        if bm = val_bm
+          bm.release
+        else
+          val_buf.release
+        end
+        raise ex
       end
     end
 
@@ -103,58 +170,135 @@ module Arrow
       end
 
       words = ValidityBitmap.words_for_bits(len)
-      val_buf = AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-      valid_buf = AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+      byte_len = words.to_i64 * 8_i64
+      val_buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: true)
+      valid_buf : AlignedBuffer? = nil
+      val_bm : ValidityBitmap? = nil
+      out_valid_bm : ValidityBitmap? = nil
 
-      if left.values.bit_offset == 0 && right.values.bit_offset == 0 &&
-         (l_valid.nil? || l_valid.bit_offset == 0) &&
-         (r_valid.nil? || r_valid.bit_offset == 0)
-        lv_w = left.values.buffer.as_ptr(UInt64)
-        rv_w = right.values.buffer.as_ptr(UInt64)
-        ln_w = l_valid.try(&.buffer.as_ptr(UInt64))
-        rn_w = r_valid.try(&.buffer.as_ptr(UInt64))
+      begin
+        valid_buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: true)
         out_val = val_buf.as_ptr(UInt64)
         out_valid = valid_buf.as_ptr(UInt64)
-
-        words.times do |w|
-          av = lv_w[w]
-          bv = rv_w[w]
-          an = ln_w ? ln_w[w] : UInt64::MAX
-          bn = rn_w ? rn_w[w] : UInt64::MAX
-
-          a_true = an & av
-          b_true = bn & bv
-          out_valid[w] = (an & bn) | a_true | b_true
-          out_val[w] = a_true | b_true
-        end
-
+        full_words = len >> 6
         rem = len & 63
-        if rem > 0
-          mask = (1_u64 << rem) - 1_u64
-          out_val[len >> 6] &= mask
-          out_valid[len >> 6] &= mask
-        end
-      else
-        vp = val_buf.data_ptr
-        np = valid_buf.data_ptr
-        len.times do |i|
-          an = left.valid?(i)
-          bn = right.valid?(i)
-          a_true = an && left.values.valid?(i)
-          b_true = bn && right.values.valid?(i)
-          if (an && bn) || a_true || b_true
-            np[i >> 3] |= (1_u8 << (i & 7))
-            vp[i >> 3] |= (1_u8 << (i & 7)) if a_true || b_true
+        all_valid = true
+
+        lv_buf = left.values.buffer
+        rv_buf = right.values.buffer
+        ln_buf = l_valid.try(&.buffer)
+        rn_buf = r_valid.try(&.buffer)
+
+        aligned_fast = left.values.bit_offset == 0 && right.values.bit_offset == 0 &&
+                       (l_valid.nil? || l_valid.bit_offset == 0) &&
+                       (r_valid.nil? || r_valid.bit_offset == 0) &&
+                       lv_buf.byte_length >= byte_len && rv_buf.byte_length >= byte_len &&
+                       (ln_buf.nil? || ln_buf.byte_length >= byte_len) &&
+                       (rn_buf.nil? || rn_buf.byte_length >= byte_len) &&
+                       (lv_buf.data_ptr.address & 7_u64) == 0_u64 &&
+                       (rv_buf.data_ptr.address & 7_u64) == 0_u64 &&
+                       (ln_buf.nil? || (ln_buf.data_ptr.address & 7_u64) == 0_u64) &&
+                       (rn_buf.nil? || (rn_buf.data_ptr.address & 7_u64) == 0_u64)
+
+        if aligned_fast
+          lv_w = lv_buf.as_ptr(UInt64)
+          rv_w = rv_buf.as_ptr(UInt64)
+          ln_w = ln_buf.try(&.as_ptr(UInt64))
+          rn_w = rn_buf.try(&.as_ptr(UInt64))
+
+          full_words.times do |w|
+            av = lv_w[w]
+            bv = rv_w[w]
+            an = ln_w ? ln_w[w] : UInt64::MAX
+            bn = rn_w ? rn_w[w] : UInt64::MAX
+
+            a_true = an & av
+            b_true = bn & bv
+            ov = (an & bn) | a_true | b_true
+            out_valid[w] = ov
+            out_val[w] = a_true | b_true
+            all_valid = false if ov != UInt64::MAX
+          end
+
+          if rem > 0
+            w = full_words
+            av = lv_w[w]
+            bv = rv_w[w]
+            an = ln_w ? ln_w[w] : UInt64::MAX
+            bn = rn_w ? rn_w[w] : UInt64::MAX
+            mask = (1_u64 << rem) - 1_u64
+            a_true = an & av
+            b_true = bn & bv
+            ov = ((an & bn) | a_true | b_true) & mask
+            out_valid[w] = ov
+            out_val[w] = (a_true | b_true) & mask
+            all_valid = false if ov != mask
+          end
+        else
+          lv_ptr = lv_buf.data_ptr
+          lv_len = lv_buf.byte_length
+          lv_off = left.values.bit_offset.to_i64
+          rv_ptr = rv_buf.data_ptr
+          rv_len = rv_buf.byte_length
+          rv_off = right.values.bit_offset.to_i64
+          ln_ptr = ln_buf.try(&.data_ptr)
+          ln_len = ln_buf ? ln_buf.byte_length : 0_i64
+          ln_off = l_valid ? l_valid.bit_offset.to_i64 : 0_i64
+          rn_ptr = rn_buf.try(&.data_ptr)
+          rn_len = rn_buf ? rn_buf.byte_length : 0_i64
+          rn_off = r_valid ? r_valid.bit_offset.to_i64 : 0_i64
+
+          full_words.times do |w|
+            bit_off = w.to_i64 << 6
+            av = ValidityBitmap.read_word_at(lv_ptr, lv_len, lv_off + bit_off)
+            bv = ValidityBitmap.read_word_at(rv_ptr, rv_len, rv_off + bit_off)
+            an = ln_ptr ? ValidityBitmap.read_word_at(ln_ptr, ln_len, ln_off + bit_off) : UInt64::MAX
+            bn = rn_ptr ? ValidityBitmap.read_word_at(rn_ptr, rn_len, rn_off + bit_off) : UInt64::MAX
+
+            a_true = an & av
+            b_true = bn & bv
+            ov = (an & bn) | a_true | b_true
+            out_valid[w] = ov
+            out_val[w] = a_true | b_true
+            all_valid = false if ov != UInt64::MAX
+          end
+
+          if rem > 0
+            bit_off = full_words.to_i64 << 6
+            av = ValidityBitmap.read_word_at(lv_ptr, lv_len, lv_off + bit_off)
+            bv = ValidityBitmap.read_word_at(rv_ptr, rv_len, rv_off + bit_off)
+            an = ln_ptr ? ValidityBitmap.read_word_at(ln_ptr, ln_len, ln_off + bit_off) : UInt64::MAX
+            bn = rn_ptr ? ValidityBitmap.read_word_at(rn_ptr, rn_len, rn_off + bit_off) : UInt64::MAX
+            mask = (1_u64 << rem) - 1_u64
+            a_true = an & av
+            b_true = bn & bv
+            ov = ((an & bn) | a_true | b_true) & mask
+            out_valid[full_words] = ov
+            out_val[full_words] = (a_true | b_true) & mask
+            all_valid = false if ov != mask
           end
         end
-      end
 
-      vb = ValidityBitmap.new(valid_buf, 0, len)
-      if vb.all_valid?
-        vb.release
-        BooleanArray.new(ValidityBitmap.new(val_buf, 0, len), nil, len)
-      else
-        BooleanArray.new(ValidityBitmap.new(val_buf, 0, len), vb, len)
+        if all_valid
+          valid_buf.release
+          valid_buf = nil
+        else
+          vb = valid_buf
+          valid_buf = nil
+          out_valid_bm = ValidityBitmap.new(vb, 0, len)
+        end
+
+        val_bm = ValidityBitmap.new(val_buf, 0, len)
+        BooleanArray.new(val_bm, out_valid_bm, len)
+      rescue ex
+        out_valid_bm.try(&.release)
+        valid_buf.try(&.release)
+        if bm = val_bm
+          bm.release
+        else
+          val_buf.release
+        end
+        raise ex
       end
     end
 
@@ -163,7 +307,16 @@ module Arrow
       input : BooleanArray,
       pool : MemoryPool = MemoryPool.default,
     ) : BooleanArray
-      BooleanArray.new(input.values.bitwise_not(pool), input.validity.try(&.retain), input.length)
+      not_vals = input.values.bitwise_not(pool)
+      ret_valid : ValidityBitmap? = nil
+      begin
+        ret_valid = input.validity.try(&.retain)
+        BooleanArray.new(not_vals, ret_valid, input.length)
+      rescue ex
+        ret_valid.try(&.release)
+        not_vals.release
+        raise ex
+      end
     end
   end
 end

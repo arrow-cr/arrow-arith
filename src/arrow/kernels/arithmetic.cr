@@ -1,6 +1,14 @@
 require "arrow-array"
 
 module Arrow
+  {% unless flag?(:msvc) %}
+    @[Link("m")]
+  {% end %}
+  private lib ArrowLibM
+    fun fmod(x : Float64, y : Float64) : Float64
+    fun fmodf(x : Float32, y : Float32) : Float32
+  end
+
   module Kernels
     extend self
 
@@ -12,24 +20,31 @@ module Arrow
     ) : PrimitiveArray(T) forall T
       check_same_length!(left, right)
       len = left.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
+      begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
 
-      # Tight contiguous loop: LLVM 23 auto-vectorizes to NEON/AVX2.
-      i = 0
-      while i < len
-        {% if T == Float32 || T == Float64 %}
-          out_ptr[i] = l_ptr[i] + r_ptr[i]
-        {% else %}
-          out_ptr[i] = l_ptr[i] &+ r_ptr[i]
-        {% end %}
-        i += 1
+        # Tight contiguous loop: LLVM auto-vectorizes to NEON/AVX2.
+        i = 0
+        while i < len
+          {% if T == Float32 || T == Float64 %}
+            out_ptr[i] = l_ptr[i] + r_ptr[i]
+          {% else %}
+            out_ptr[i] = l_ptr[i] &+ r_ptr[i]
+          {% end %}
+          i += 1
+        end
+
+        out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
+      rescue ex
+        out_valid.try(&.release)
+        out_buf.release
+        raise ex
       end
-
-      out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
-      PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
     end
 
     # Checked element-wise addition for primitive integer arrays.
@@ -43,16 +58,17 @@ module Arrow
       len = left.length
       out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
       out_buf = begin
-        AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
+        AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
       rescue ex
         out_valid.try(&.release)
         raise ex
       end
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
 
       begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+
         if valid = out_valid
           i = 0
           while i < len
@@ -70,6 +86,8 @@ module Arrow
             i += 1
           end
         end
+
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       rescue ex : OverflowError
         out_buf.release
         out_valid.try(&.release)
@@ -79,8 +97,6 @@ module Arrow
         out_valid.try(&.release)
         raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
     end
 
     # Vectorized array + scalar addition.
@@ -90,21 +106,29 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : PrimitiveArray(T) forall T
       len = left.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
+      begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
 
-      i = 0
-      while i < len
-        {% if T == Float32 || T == Float64 %}
-          out_ptr[i] = l_ptr[i] + scalar
-        {% else %}
-          out_ptr[i] = l_ptr[i] &+ scalar
-        {% end %}
-        i += 1
+        i = 0
+        while i < len
+          {% if T == Float32 || T == Float64 %}
+            out_ptr[i] = l_ptr[i] + scalar
+          {% else %}
+            out_ptr[i] = l_ptr[i] &+ scalar
+          {% end %}
+          i += 1
+        end
+
+        out_valid = left.validity.try(&.retain)
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
+      rescue ex
+        out_valid.try(&.release)
+        out_buf.release
+        raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, left.validity.try(&.retain), left.data_type)
     end
 
     # Vectorized element-wise subtraction.
@@ -115,23 +139,30 @@ module Arrow
     ) : PrimitiveArray(T) forall T
       check_same_length!(left, right)
       len = left.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
+      begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
 
-      i = 0
-      while i < len
-        {% if T == Float32 || T == Float64 %}
-          out_ptr[i] = l_ptr[i] - r_ptr[i]
-        {% else %}
-          out_ptr[i] = l_ptr[i] &- r_ptr[i]
-        {% end %}
-        i += 1
+        i = 0
+        while i < len
+          {% if T == Float32 || T == Float64 %}
+            out_ptr[i] = l_ptr[i] - r_ptr[i]
+          {% else %}
+            out_ptr[i] = l_ptr[i] &- r_ptr[i]
+          {% end %}
+          i += 1
+        end
+
+        out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
+      rescue ex
+        out_valid.try(&.release)
+        out_buf.release
+        raise ex
       end
-
-      out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
-      PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
     end
 
     # Checked element-wise subtraction for primitive integer arrays.
@@ -145,16 +176,17 @@ module Arrow
       len = left.length
       out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
       out_buf = begin
-        AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
+        AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
       rescue ex
         out_valid.try(&.release)
         raise ex
       end
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
 
       begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+
         if valid = out_valid
           i = 0
           while i < len
@@ -172,6 +204,8 @@ module Arrow
             i += 1
           end
         end
+
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       rescue ex : OverflowError
         out_buf.release
         out_valid.try(&.release)
@@ -181,8 +215,6 @@ module Arrow
         out_valid.try(&.release)
         raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
     end
 
     # Vectorized array - scalar subtraction.
@@ -192,21 +224,29 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : PrimitiveArray(T) forall T
       len = left.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
+      begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
 
-      i = 0
-      while i < len
-        {% if T == Float32 || T == Float64 %}
-          out_ptr[i] = l_ptr[i] - scalar
-        {% else %}
-          out_ptr[i] = l_ptr[i] &- scalar
-        {% end %}
-        i += 1
+        i = 0
+        while i < len
+          {% if T == Float32 || T == Float64 %}
+            out_ptr[i] = l_ptr[i] - scalar
+          {% else %}
+            out_ptr[i] = l_ptr[i] &- scalar
+          {% end %}
+          i += 1
+        end
+
+        out_valid = left.validity.try(&.retain)
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
+      rescue ex
+        out_valid.try(&.release)
+        out_buf.release
+        raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, left.validity.try(&.retain), left.data_type)
     end
 
     # Vectorized scalar - array subtraction.
@@ -216,21 +256,29 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : PrimitiveArray(T) forall T
       len = right.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      r_ptr = right.values_ptr
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
+      begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        r_ptr = right.to_slice.to_unsafe
 
-      i = 0
-      while i < len
-        {% if T == Float32 || T == Float64 %}
-          out_ptr[i] = scalar - r_ptr[i]
-        {% else %}
-          out_ptr[i] = scalar &- r_ptr[i]
-        {% end %}
-        i += 1
+        i = 0
+        while i < len
+          {% if T == Float32 || T == Float64 %}
+            out_ptr[i] = scalar - r_ptr[i]
+          {% else %}
+            out_ptr[i] = scalar &- r_ptr[i]
+          {% end %}
+          i += 1
+        end
+
+        out_valid = right.validity.try(&.retain)
+        PrimitiveArray(T).new(out_buf, len, out_valid, right.data_type)
+      rescue ex
+        out_valid.try(&.release)
+        out_buf.release
+        raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, right.validity.try(&.retain), right.data_type)
     end
 
     # Vectorized element-wise multiplication.
@@ -241,23 +289,30 @@ module Arrow
     ) : PrimitiveArray(T) forall T
       check_same_length!(left, right)
       len = left.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
+      begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
 
-      i = 0
-      while i < len
-        {% if T == Float32 || T == Float64 %}
-          out_ptr[i] = l_ptr[i] * r_ptr[i]
-        {% else %}
-          out_ptr[i] = l_ptr[i] &* r_ptr[i]
-        {% end %}
-        i += 1
+        i = 0
+        while i < len
+          {% if T == Float32 || T == Float64 %}
+            out_ptr[i] = l_ptr[i] * r_ptr[i]
+          {% else %}
+            out_ptr[i] = l_ptr[i] &* r_ptr[i]
+          {% end %}
+          i += 1
+        end
+
+        out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
+      rescue ex
+        out_valid.try(&.release)
+        out_buf.release
+        raise ex
       end
-
-      out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
-      PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
     end
 
     # Checked element-wise multiplication for primitive integer arrays.
@@ -271,16 +326,17 @@ module Arrow
       len = left.length
       out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
       out_buf = begin
-        AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
+        AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
       rescue ex
         out_valid.try(&.release)
         raise ex
       end
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
 
       begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+
         if valid = out_valid
           i = 0
           while i < len
@@ -298,6 +354,8 @@ module Arrow
             i += 1
           end
         end
+
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       rescue ex : OverflowError
         out_buf.release
         out_valid.try(&.release)
@@ -307,8 +365,6 @@ module Arrow
         out_valid.try(&.release)
         raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
     end
 
     # Vectorized array * scalar multiplication.
@@ -318,21 +374,29 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : PrimitiveArray(T) forall T
       len = left.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
+      begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
 
-      i = 0
-      while i < len
-        {% if T == Float32 || T == Float64 %}
-          out_ptr[i] = l_ptr[i] * scalar
-        {% else %}
-          out_ptr[i] = l_ptr[i] &* scalar
-        {% end %}
-        i += 1
+        i = 0
+        while i < len
+          {% if T == Float32 || T == Float64 %}
+            out_ptr[i] = l_ptr[i] * scalar
+          {% else %}
+            out_ptr[i] = l_ptr[i] &* scalar
+          {% end %}
+          i += 1
+        end
+
+        out_valid = left.validity.try(&.retain)
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
+      rescue ex
+        out_valid.try(&.release)
+        out_buf.release
+        raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, left.validity.try(&.retain), left.data_type)
     end
 
     # Vectorized unary negation (`-x`).
@@ -344,21 +408,86 @@ module Arrow
         raise TypeError.new("Unary negation not supported for unsigned type #{T}")
       {% else %}
         len = input.length
-        out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-        out_ptr = out_buf.as_ptr(T)
-        src_ptr = input.values_ptr
+        out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+        out_valid : ValidityBitmap? = nil
+        begin
+          out_ptr = out_buf.as_slice(T, len).to_unsafe
+          src_ptr = input.to_slice.to_unsafe
 
-        i = 0
-        while i < len
-          {% if T == Float32 || T == Float64 %}
-            out_ptr[i] = -src_ptr[i]
-          {% else %}
-            out_ptr[i] = T.zero &- src_ptr[i]
-          {% end %}
-          i += 1
+          i = 0
+          while i < len
+            {% if T == Float32 || T == Float64 %}
+              out_ptr[i] = -src_ptr[i]
+            {% else %}
+              out_ptr[i] = T.zero &- src_ptr[i]
+            {% end %}
+            i += 1
+          end
+
+          out_valid = input.validity.try(&.retain)
+          PrimitiveArray(T).new(out_buf, len, out_valid, input.data_type)
+        rescue ex
+          out_valid.try(&.release)
+          out_buf.release
+          raise ex
         end
+      {% end %}
+    end
 
-        PrimitiveArray(T).new(out_buf, len, input.validity.try(&.retain), input.data_type)
+    # Checked unary negation (`-x`).
+    # Raises `Arrow::ArithmeticError` on `T::MIN` for any valid signed integer row.
+    def neg_checked(
+      input : PrimitiveArray(T),
+      pool : MemoryPool = MemoryPool.default,
+    ) : PrimitiveArray(T) forall T
+      {% if T == UInt8 || T == UInt16 || T == UInt32 || T == UInt64 %}
+        raise TypeError.new("Unary negation not supported for unsigned type #{T}")
+      {% else %}
+        len = input.length
+        out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+        out_valid : ValidityBitmap? = nil
+        begin
+          out_ptr = out_buf.as_slice(T, len).to_unsafe
+          src_ptr = input.to_slice.to_unsafe
+          src_valid = input.validity
+
+          {% if T == Float32 || T == Float64 %}
+            i = 0
+            while i < len
+              out_ptr[i] = -src_ptr[i]
+              i += 1
+            end
+          {% else %}
+            if src_valid
+              i = 0
+              while i < len
+                if src_valid.valid?(i)
+                  v = src_ptr[i]
+                  raise ArithmeticError.new("Arithmetic overflow in neg_checked at row #{i}") if v == T::MIN
+                  out_ptr[i] = T.zero &- v
+                else
+                  out_ptr[i] = T.zero
+                end
+                i += 1
+              end
+            else
+              i = 0
+              while i < len
+                v = src_ptr[i]
+                raise ArithmeticError.new("Arithmetic overflow in neg_checked at row #{i}") if v == T::MIN
+                out_ptr[i] = T.zero &- v
+                i += 1
+              end
+            end
+          {% end %}
+
+          out_valid = src_valid.try(&.retain)
+          PrimitiveArray(T).new(out_buf, len, out_valid, input.data_type)
+        rescue ex
+          out_valid.try(&.release)
+          out_buf.release
+          raise ex
+        end
       {% end %}
     end
 
@@ -374,16 +503,17 @@ module Arrow
       len = left.length
       out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
       out_buf = begin
-        AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
+        AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
       rescue ex
         out_valid.try(&.release)
         raise ex
       end
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
 
       begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+
         {% if T == Float32 || T == Float64 %}
           i = 0
           while i < len
@@ -400,7 +530,7 @@ module Arrow
                 {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
                   raise ArithmeticError.new("Integer division overflow at row #{i}") if l_ptr[i] == T::MIN && denom == -1
                 {% end %}
-                out_ptr[i] = l_ptr[i].tdiv(denom)
+                out_ptr[i] = l_ptr[i].unsafe_div(denom)
               else
                 out_ptr[i] = T.zero
               end
@@ -414,18 +544,18 @@ module Arrow
               {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
                 raise ArithmeticError.new("Integer division overflow at row #{i}") if l_ptr[i] == T::MIN && denom == -1
               {% end %}
-              out_ptr[i] = l_ptr[i].tdiv(denom)
+              out_ptr[i] = l_ptr[i].unsafe_div(denom)
               i += 1
             end
           end
         {% end %}
+
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       rescue ex
         out_buf.release
         out_valid.try(&.release)
         raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
     end
 
     # Vectorized array / scalar division.
@@ -435,12 +565,14 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : PrimitiveArray(T) forall T
       len = left.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      src_valid = left.validity
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
 
       begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        src_valid = left.validity
+
         {% if T == Float32 || T == Float64 %}
           i = 0
           while i < len
@@ -464,7 +596,7 @@ module Arrow
                 {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
                   raise ArithmeticError.new("Integer division overflow at row #{i}") if l_ptr[i] == T::MIN && scalar == -1
                 {% end %}
-                out_ptr[i] = l_ptr[i].tdiv(scalar)
+                out_ptr[i] = l_ptr[i].unsafe_div(scalar)
               else
                 out_ptr[i] = T.zero
               end
@@ -476,17 +608,19 @@ module Arrow
               {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
                 raise ArithmeticError.new("Integer division overflow at row #{i}") if l_ptr[i] == T::MIN && scalar == -1
               {% end %}
-              out_ptr[i] = l_ptr[i].tdiv(scalar)
+              out_ptr[i] = l_ptr[i].unsafe_div(scalar)
               i += 1
             end
           end
         {% end %}
+
+        out_valid = src_valid.try(&.retain)
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       rescue ex
+        out_valid.try(&.release)
         out_buf.release
         raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, src_valid.try(&.retain), left.data_type)
     end
 
     # Vectorized scalar / array division.
@@ -496,12 +630,14 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : PrimitiveArray(T) forall T
       len = right.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      r_ptr = right.values_ptr
-      src_valid = right.validity
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
 
       begin
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+        src_valid = right.validity
+
         {% if T == Float32 || T == Float64 %}
           i = 0
           while i < len
@@ -518,7 +654,7 @@ module Arrow
                 {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
                   raise ArithmeticError.new("Integer division overflow at row #{i}") if scalar == T::MIN && denom == -1
                 {% end %}
-                out_ptr[i] = scalar.tdiv(denom)
+                out_ptr[i] = scalar.unsafe_div(denom)
               else
                 out_ptr[i] = T.zero
               end
@@ -532,20 +668,24 @@ module Arrow
               {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
                 raise ArithmeticError.new("Integer division overflow at row #{i}") if scalar == T::MIN && denom == -1
               {% end %}
-              out_ptr[i] = scalar.tdiv(denom)
+              out_ptr[i] = scalar.unsafe_div(denom)
               i += 1
             end
           end
         {% end %}
+
+        out_valid = src_valid.try(&.retain)
+        PrimitiveArray(T).new(out_buf, len, out_valid, right.data_type)
       rescue ex
+        out_valid.try(&.release)
         out_buf.release
         raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, src_valid.try(&.retain), right.data_type)
     end
 
     # Vectorized element-wise truncated remainder (`a % b`, matching SQL/Arrow-RS `rem`).
+    # For floating-point types, uses IEEE-754 `fmod`/`fmodf` (produces `NaN` on `0.0`
+    # without raising, and never crashes on NULL rows containing `0.0`).
     def rem(
       left : PrimitiveArray(T),
       right : PrimitiveArray(T),
@@ -555,20 +695,27 @@ module Arrow
       len = left.length
       out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
       out_buf = begin
-        AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
+        AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
       rescue ex
         out_valid.try(&.release)
         raise ex
       end
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
 
       begin
-        {% if T == Float32 || T == Float64 %}
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+
+        {% if T == Float32 %}
           i = 0
           while i < len
-            out_ptr[i] = l_ptr[i].remainder(r_ptr[i])
+            out_ptr[i] = ArrowLibM.fmodf(l_ptr[i], r_ptr[i])
+            i += 1
+          end
+        {% elsif T == Float64 %}
+          i = 0
+          while i < len
+            out_ptr[i] = ArrowLibM.fmod(l_ptr[i], r_ptr[i])
             i += 1
           end
         {% else %}
@@ -579,9 +726,9 @@ module Arrow
                 denom = r_ptr[i]
                 raise ArithmeticError.new("Modulo by zero at row #{i}") if denom == 0
                 {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
-                  out_ptr[i] = (l_ptr[i] == T::MIN && denom == -1) ? T.zero : l_ptr[i].remainder(denom)
+                  out_ptr[i] = (l_ptr[i] == T::MIN && denom == -1) ? T.zero : l_ptr[i].unsafe_mod(denom)
                 {% else %}
-                  out_ptr[i] = l_ptr[i].remainder(denom)
+                  out_ptr[i] = l_ptr[i].unsafe_mod(denom)
                 {% end %}
               else
                 out_ptr[i] = T.zero
@@ -594,21 +741,21 @@ module Arrow
               denom = r_ptr[i]
               raise ArithmeticError.new("Modulo by zero at row #{i}") if denom == 0
               {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
-                out_ptr[i] = (l_ptr[i] == T::MIN && denom == -1) ? T.zero : l_ptr[i].remainder(denom)
+                out_ptr[i] = (l_ptr[i] == T::MIN && denom == -1) ? T.zero : l_ptr[i].unsafe_mod(denom)
               {% else %}
-                out_ptr[i] = l_ptr[i].remainder(denom)
+                out_ptr[i] = l_ptr[i].unsafe_mod(denom)
               {% end %}
               i += 1
             end
           end
         {% end %}
+
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       rescue ex
         out_buf.release
         out_valid.try(&.release)
         raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
     end
 
     # Alias for `rem` (SQL `MOD`).
@@ -627,16 +774,24 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : PrimitiveArray(T) forall T
       len = left.length
-      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(T)
-      l_ptr = left.values_ptr
-      src_valid = left.validity
+      out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_valid : ValidityBitmap? = nil
 
       begin
-        {% if T == Float32 || T == Float64 %}
+        out_ptr = out_buf.as_slice(T, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        src_valid = left.validity
+
+        {% if T == Float32 %}
           i = 0
           while i < len
-            out_ptr[i] = l_ptr[i].remainder(scalar)
+            out_ptr[i] = ArrowLibM.fmodf(l_ptr[i], scalar)
+            i += 1
+          end
+        {% elsif T == Float64 %}
+          i = 0
+          while i < len
+            out_ptr[i] = ArrowLibM.fmod(l_ptr[i], scalar)
             i += 1
           end
         {% else %}
@@ -654,9 +809,9 @@ module Arrow
             while i < len
               if src_valid.valid?(i)
                 {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
-                  out_ptr[i] = (l_ptr[i] == T::MIN && scalar == -1) ? T.zero : l_ptr[i].remainder(scalar)
+                  out_ptr[i] = (l_ptr[i] == T::MIN && scalar == -1) ? T.zero : l_ptr[i].unsafe_mod(scalar)
                 {% else %}
-                  out_ptr[i] = l_ptr[i].remainder(scalar)
+                  out_ptr[i] = l_ptr[i].unsafe_mod(scalar)
                 {% end %}
               else
                 out_ptr[i] = T.zero
@@ -667,20 +822,22 @@ module Arrow
             i = 0
             while i < len
               {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
-                out_ptr[i] = (l_ptr[i] == T::MIN && scalar == -1) ? T.zero : l_ptr[i].remainder(scalar)
+                out_ptr[i] = (l_ptr[i] == T::MIN && scalar == -1) ? T.zero : l_ptr[i].unsafe_mod(scalar)
               {% else %}
-                out_ptr[i] = l_ptr[i].remainder(scalar)
+                out_ptr[i] = l_ptr[i].unsafe_mod(scalar)
               {% end %}
               i += 1
             end
           end
         {% end %}
+
+        out_valid = src_valid.try(&.retain)
+        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       rescue ex
+        out_valid.try(&.release)
         out_buf.release
         raise ex
       end
-
-      PrimitiveArray(T).new(out_buf, len, src_valid.try(&.retain), left.data_type)
     end
 
     # ------------------------------------------------------------------
@@ -697,17 +854,24 @@ module Arrow
       {% else %}
         check_same_length!(left, right)
         len = left.length
-        out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-        out_ptr = out_buf.as_ptr(T)
-        l_ptr = left.values_ptr
-        r_ptr = right.values_ptr
-        i = 0
-        while i < len
-          out_ptr[i] = l_ptr[i] & r_ptr[i]
-          i += 1
+        out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+        out_valid : ValidityBitmap? = nil
+        begin
+          out_ptr = out_buf.as_slice(T, len).to_unsafe
+          l_ptr = left.to_slice.to_unsafe
+          r_ptr = right.to_slice.to_unsafe
+          i = 0
+          while i < len
+            out_ptr[i] = l_ptr[i] & r_ptr[i]
+            i += 1
+          end
+          out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
+          PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
+        rescue ex
+          out_valid.try(&.release)
+          out_buf.release
+          raise ex
         end
-        out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
-        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       {% end %}
     end
 
@@ -721,17 +885,24 @@ module Arrow
       {% else %}
         check_same_length!(left, right)
         len = left.length
-        out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-        out_ptr = out_buf.as_ptr(T)
-        l_ptr = left.values_ptr
-        r_ptr = right.values_ptr
-        i = 0
-        while i < len
-          out_ptr[i] = l_ptr[i] | r_ptr[i]
-          i += 1
+        out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+        out_valid : ValidityBitmap? = nil
+        begin
+          out_ptr = out_buf.as_slice(T, len).to_unsafe
+          l_ptr = left.to_slice.to_unsafe
+          r_ptr = right.to_slice.to_unsafe
+          i = 0
+          while i < len
+            out_ptr[i] = l_ptr[i] | r_ptr[i]
+            i += 1
+          end
+          out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
+          PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
+        rescue ex
+          out_valid.try(&.release)
+          out_buf.release
+          raise ex
         end
-        out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
-        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       {% end %}
     end
 
@@ -745,17 +916,24 @@ module Arrow
       {% else %}
         check_same_length!(left, right)
         len = left.length
-        out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
-        out_ptr = out_buf.as_ptr(T)
-        l_ptr = left.values_ptr
-        r_ptr = right.values_ptr
-        i = 0
-        while i < len
-          out_ptr[i] = l_ptr[i] ^ r_ptr[i]
-          i += 1
+        out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+        out_valid : ValidityBitmap? = nil
+        begin
+          out_ptr = out_buf.as_slice(T, len).to_unsafe
+          l_ptr = left.to_slice.to_unsafe
+          r_ptr = right.to_slice.to_unsafe
+          i = 0
+          while i < len
+            out_ptr[i] = l_ptr[i] ^ r_ptr[i]
+            i += 1
+          end
+          out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
+          PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
+        rescue ex
+          out_valid.try(&.release)
+          out_buf.release
+          raise ex
         end
-        out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
-        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       {% end %}
     end
 
@@ -772,36 +950,49 @@ module Arrow
         bits = sizeof(T) * 8
         out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
         out_buf = begin
-          AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
+          AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
         rescue ex
           out_valid.try(&.release)
           raise ex
         end
-        out_ptr = out_buf.as_ptr(T)
-        l_ptr = left.values_ptr
-        r_ptr = right.values_ptr
 
         begin
-          i = 0
-          while i < len
-            if out_valid.nil? || out_valid.valid?(i)
+          out_ptr = out_buf.as_slice(T, len).to_unsafe
+          l_ptr = left.to_slice.to_unsafe
+          r_ptr = right.to_slice.to_unsafe
+
+          if valid = out_valid
+            i = 0
+            while i < len
+              if valid.valid?(i)
+                shift = r_ptr[i]
+                {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
+                  raise ArithmeticError.new("Negative shift count #{shift} at row #{i}") if shift < 0
+                {% end %}
+                out_ptr[i] = shift >= bits ? T.zero : l_ptr[i].unsafe_shl(shift)
+              else
+                out_ptr[i] = T.zero
+              end
+              i += 1
+            end
+          else
+            i = 0
+            while i < len
               shift = r_ptr[i]
               {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
                 raise ArithmeticError.new("Negative shift count #{shift} at row #{i}") if shift < 0
               {% end %}
               out_ptr[i] = shift >= bits ? T.zero : l_ptr[i].unsafe_shl(shift)
-            else
-              out_ptr[i] = T.zero
+              i += 1
             end
-            i += 1
           end
+
+          PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
         rescue ex
           out_buf.release
           out_valid.try(&.release)
           raise ex
         end
-
-        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       {% end %}
     end
 
@@ -818,19 +1009,36 @@ module Arrow
         bits = sizeof(T) * 8
         out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
         out_buf = begin
-          AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: false)
+          AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
         rescue ex
           out_valid.try(&.release)
           raise ex
         end
-        out_ptr = out_buf.as_ptr(T)
-        l_ptr = left.values_ptr
-        r_ptr = right.values_ptr
 
         begin
-          i = 0
-          while i < len
-            if out_valid.nil? || out_valid.valid?(i)
+          out_ptr = out_buf.as_slice(T, len).to_unsafe
+          l_ptr = left.to_slice.to_unsafe
+          r_ptr = right.to_slice.to_unsafe
+
+          if valid = out_valid
+            i = 0
+            while i < len
+              if valid.valid?(i)
+                shift = r_ptr[i]
+                {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
+                  raise ArithmeticError.new("Negative shift count #{shift} at row #{i}") if shift < 0
+                  out_ptr[i] = shift >= bits ? (l_ptr[i] < 0 ? T.new(-1) : T.zero) : l_ptr[i].unsafe_shr(shift)
+                {% else %}
+                  out_ptr[i] = shift >= bits ? T.zero : l_ptr[i].unsafe_shr(shift)
+                {% end %}
+              else
+                out_ptr[i] = T.zero
+              end
+              i += 1
+            end
+          else
+            i = 0
+            while i < len
               shift = r_ptr[i]
               {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
                 raise ArithmeticError.new("Negative shift count #{shift} at row #{i}") if shift < 0
@@ -838,18 +1046,16 @@ module Arrow
               {% else %}
                 out_ptr[i] = shift >= bits ? T.zero : l_ptr[i].unsafe_shr(shift)
               {% end %}
-            else
-              out_ptr[i] = T.zero
+              i += 1
             end
-            i += 1
           end
+
+          PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
         rescue ex
           out_buf.release
           out_valid.try(&.release)
           raise ex
         end
-
-        PrimitiveArray(T).new(out_buf, len, out_valid, left.data_type)
       {% end %}
     end
 
@@ -879,29 +1085,42 @@ module Arrow
     ) : Decimal128Array
       len = input.length
       out_buf = AlignedBuffer.allocate(len.to_i64 * Decimal128Array::BYTE_WIDTH, pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(Int128)
-      src_ptr = input.values_ptr
-      src_valid = input.validity
+      out_valid : ValidityBitmap? = nil
 
       begin
-        i = 0
-        while i < len
-          if src_valid.nil? || src_valid.valid?(i)
-            out_ptr[i] = -src_ptr[i]
-          else
-            out_ptr[i] = 0_i128
+        out_ptr = out_buf.as_slice(Int128, len).to_unsafe
+        src_ptr = input.to_slice.to_unsafe
+        src_valid = input.validity
+
+        if src_valid
+          i = 0
+          while i < len
+            if src_valid.valid?(i)
+              out_ptr[i] = -src_ptr[i]
+            else
+              out_ptr[i] = 0_i128
+            end
+            i += 1
           end
-          i += 1
+        else
+          i = 0
+          while i < len
+            out_ptr[i] = -src_ptr[i]
+            i += 1
+          end
         end
+
+        out_valid = src_valid.try(&.retain)
+        Decimal128Array.new(out_buf, len, out_valid, input.data_type)
       rescue ex : OverflowError
+        out_valid.try(&.release)
         out_buf.release
         raise ArithmeticError.new("Decimal128 negation overflow: #{ex.message}")
       rescue ex
+        out_valid.try(&.release)
         out_buf.release
         raise ex
       end
-
-      Decimal128Array.new(out_buf, len, src_valid.try(&.retain), input.data_type)
     end
 
     def mul(
@@ -926,23 +1145,37 @@ module Arrow
         out_valid.try(&.release)
         raise ex
       end
-      out_ptr = out_buf.as_ptr(Int128)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
 
       begin
-        i = 0
-        while i < len
-          if out_valid.nil? || out_valid.valid?(i)
+        out_ptr = out_buf.as_slice(Int128, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+
+        if valid = out_valid
+          i = 0
+          while i < len
+            if valid.valid?(i)
+              prod = l_ptr[i] * r_ptr[i]
+              mag = prod < 0 ? (0_u128 &- prod.to_u128!) : prod.to_u128!
+              raise ArithmeticError.new("Decimal128 multiplication overflow at row #{i}") if mag >= max_mag
+              out_ptr[i] = prod
+            else
+              out_ptr[i] = 0_i128
+            end
+            i += 1
+          end
+        else
+          i = 0
+          while i < len
             prod = l_ptr[i] * r_ptr[i]
             mag = prod < 0 ? (0_u128 &- prod.to_u128!) : prod.to_u128!
             raise ArithmeticError.new("Decimal128 multiplication overflow at row #{i}") if mag >= max_mag
             out_ptr[i] = prod
-          else
-            out_ptr[i] = 0_i128
+            i += 1
           end
-          i += 1
         end
+
+        Decimal128Array.new(out_buf, len, out_valid, out_dt)
       rescue ex : OverflowError
         out_buf.release
         out_valid.try(&.release)
@@ -952,8 +1185,6 @@ module Arrow
         out_valid.try(&.release)
         raise ex
       end
-
-      Decimal128Array.new(out_buf, len, out_valid, out_dt)
     end
 
     def div(
@@ -976,14 +1207,34 @@ module Arrow
         out_valid.try(&.release)
         raise ex
       end
-      out_ptr = out_buf.as_ptr(Int128)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
 
       begin
-        i = 0
-        while i < len
-          if out_valid.nil? || out_valid.valid?(i)
+        out_ptr = out_buf.as_slice(Int128, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+
+        if valid = out_valid
+          i = 0
+          while i < len
+            if valid.valid?(i)
+              denom = r_ptr[i]
+              raise ArithmeticError.new("Decimal128 division by zero at row #{i}") if denom == 0_i128
+              quot = if r_scale >= 0
+                       decimal128_mul_div(l_ptr[i], Decimal128Array::POW10_U128[r_scale], denom)
+                     else
+                       decimal128_div_scaled(l_ptr[i], denom, Decimal128Array::POW10_U128[-r_scale])
+                     end
+              mag = quot < 0 ? (0_u128 &- quot.to_u128!) : quot.to_u128!
+              raise ArithmeticError.new("Decimal128 division overflow at row #{i}") if mag >= max_mag
+              out_ptr[i] = quot
+            else
+              out_ptr[i] = 0_i128
+            end
+            i += 1
+          end
+        else
+          i = 0
+          while i < len
             denom = r_ptr[i]
             raise ArithmeticError.new("Decimal128 division by zero at row #{i}") if denom == 0_i128
             quot = if r_scale >= 0
@@ -994,11 +1245,11 @@ module Arrow
             mag = quot < 0 ? (0_u128 &- quot.to_u128!) : quot.to_u128!
             raise ArithmeticError.new("Decimal128 division overflow at row #{i}") if mag >= max_mag
             out_ptr[i] = quot
-          else
-            out_ptr[i] = 0_i128
+            i += 1
           end
-          i += 1
         end
+
+        Decimal128Array.new(out_buf, len, out_valid, out_dt)
       rescue ex : OverflowError
         out_buf.release
         out_valid.try(&.release)
@@ -1008,8 +1259,6 @@ module Arrow
         out_valid.try(&.release)
         raise ex
       end
-
-      Decimal128Array.new(out_buf, len, out_valid, out_dt)
     end
 
     private def decimal128_add_sub(
@@ -1019,16 +1268,22 @@ module Arrow
       pool : MemoryPool,
     ) : Decimal128Array
       check_same_length!(left, right)
+      lp = left.precision.to_i32
+      rp = right.precision.to_i32
       ls = left.scale.to_i32
       rs = right.scale.to_i32
       out_scale = Math.max(ls, rs)
-      out_prec = Math.max(left.precision.to_i32, right.precision.to_i32)
-      out_prec = Math.max(out_prec, out_scale) if out_scale > out_prec
+      int_digits = Math.max(lp - ls, rp - rs)
+      out_prec = Math.min(38, Math.max(int_digits + out_scale + 1, Math.max(1, out_scale)))
       out_dt = DataType.decimal128(out_prec, out_scale)
       max_mag = Decimal128Array::POW10_U128[out_prec]
 
-      l_mult = out_scale > ls ? Decimal128Array::POW10_U128[out_scale - ls].to_i128! : 1_i128
-      r_mult = out_scale > rs ? Decimal128Array::POW10_U128[out_scale - rs].to_i128! : 1_i128
+      l_diff = out_scale - ls
+      r_diff = out_scale - rs
+      l_overflow_scale = l_diff > 38
+      r_overflow_scale = r_diff > 38
+      l_mult = (!l_overflow_scale && l_diff > 0) ? Decimal128Array::POW10_U128[l_diff].to_i128! : 1_i128
+      r_mult = (!r_overflow_scale && r_diff > 0) ? Decimal128Array::POW10_U128[r_diff].to_i128! : 1_i128
 
       len = left.length
       out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
@@ -1038,25 +1293,73 @@ module Arrow
         out_valid.try(&.release)
         raise ex
       end
-      out_ptr = out_buf.as_ptr(Int128)
-      l_ptr = left.values_ptr
-      r_ptr = right.values_ptr
 
       begin
-        i = 0
-        while i < len
-          if out_valid.nil? || out_valid.valid?(i)
-            lv = l_mult == 1_i128 ? l_ptr[i] : (l_ptr[i] * l_mult)
-            rv = r_mult == 1_i128 ? r_ptr[i] : (r_ptr[i] * r_mult)
+        out_ptr = out_buf.as_slice(Int128, len).to_unsafe
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+
+        if valid = out_valid
+          i = 0
+          while i < len
+            if valid.valid?(i)
+              lv = if l_overflow_scale
+                     raw_l = l_ptr[i]
+                     raise ArithmeticError.new("Decimal128 scale overflow at row #{i}") if raw_l != 0_i128
+                     0_i128
+                   elsif l_mult == 1_i128
+                     l_ptr[i]
+                   else
+                     l_ptr[i] * l_mult
+                   end
+              rv = if r_overflow_scale
+                     raw_r = r_ptr[i]
+                     raise ArithmeticError.new("Decimal128 scale overflow at row #{i}") if raw_r != 0_i128
+                     0_i128
+                   elsif r_mult == 1_i128
+                     r_ptr[i]
+                   else
+                     r_ptr[i] * r_mult
+                   end
+              res = subtract ? (lv - rv) : (lv + rv)
+              mag = res < 0 ? (0_u128 &- res.to_u128!) : res.to_u128!
+              raise ArithmeticError.new("Decimal128 overflow at row #{i}") if mag >= max_mag
+              out_ptr[i] = res
+            else
+              out_ptr[i] = 0_i128
+            end
+            i += 1
+          end
+        else
+          i = 0
+          while i < len
+            lv = if l_overflow_scale
+                   raw_l = l_ptr[i]
+                   raise ArithmeticError.new("Decimal128 scale overflow at row #{i}") if raw_l != 0_i128
+                   0_i128
+                 elsif l_mult == 1_i128
+                   l_ptr[i]
+                 else
+                   l_ptr[i] * l_mult
+                 end
+            rv = if r_overflow_scale
+                   raw_r = r_ptr[i]
+                   raise ArithmeticError.new("Decimal128 scale overflow at row #{i}") if raw_r != 0_i128
+                   0_i128
+                 elsif r_mult == 1_i128
+                   r_ptr[i]
+                 else
+                   r_ptr[i] * r_mult
+                 end
             res = subtract ? (lv - rv) : (lv + rv)
             mag = res < 0 ? (0_u128 &- res.to_u128!) : res.to_u128!
             raise ArithmeticError.new("Decimal128 overflow at row #{i}") if mag >= max_mag
             out_ptr[i] = res
-          else
-            out_ptr[i] = 0_i128
+            i += 1
           end
-          i += 1
         end
+
+        Decimal128Array.new(out_buf, len, out_valid, out_dt)
       rescue ex : OverflowError
         out_buf.release
         out_valid.try(&.release)
@@ -1066,8 +1369,6 @@ module Arrow
         out_valid.try(&.release)
         raise ex
       end
-
-      Decimal128Array.new(out_buf, len, out_valid, out_dt)
     end
 
     # Exact `(a * mult) / denom` using fast UInt128 path and 256-bit fallback.

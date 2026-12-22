@@ -204,4 +204,188 @@ describe "Arrow Arithmetic, Bitwise, Boolean & Aggregate Kernels" do
       arr.release
     end
   end
+
+  it "uses IEEE-754 fmod for Float32/Float64 rem and rem_scalar without crashing on zero or NULL rows" do
+    with_checked_pool do |pool|
+      # Include NULL row with 0.0 in underlying buffer AND valid row dividing by 0.0
+      a64 = Arrow::Float64Array.from_nullable([10.0, -7.0, 7.0, nil, 5.0], pool: pool)
+      b64 = Arrow::Float64Array.from_nullable([3.0, 3.0, -3.0, nil, 0.0], pool: pool)
+      r64 = K.rem(a64, b64, pool)
+      r64[0].should eq(1.0)
+      r64[1].should eq(-1.0)
+      r64[2].should eq(1.0)
+      r64[3].should be_nil
+      r64[4].not_nil!.nan?.should be_true
+      r64.release
+
+      rs64 = K.rem_scalar(a64, 0.0, pool)
+      rs64[0].not_nil!.nan?.should be_true
+      rs64[3].should be_nil
+      rs64.release
+      b64.release
+      a64.release
+
+      a32 = Arrow::Float32Array.from_nullable([-7.0_f32, nil, 5.0_f32], pool: pool)
+      b32 = Arrow::Float32Array.from_nullable([3.0_f32, nil, 0.0_f32], pool: pool)
+      r32 = K.rem(a32, b32, pool)
+      r32[0].should eq(-1.0_f32)
+      r32[1].should be_nil
+      r32[2].not_nil!.nan?.should be_true
+      r32.release
+      b32.release
+      a32.release
+    end
+  end
+
+  it "handles Decimal128 scale differences > 38 and derives precision properly on mismatched scales" do
+    with_checked_pool do |pool|
+      # Scale diff = 50 (> 38): zero and null succeed, non-zero raises ArithmeticError (not IndexError!)
+      d_neg = Arrow::Decimal128Array.from_nullable([0_i128, nil], 10, -30, pool: pool)
+      d_pos = Arrow::Decimal128Array.from_nullable([123_i128, 456_i128], 25, 20, pool: pool)
+      ok = K.add(d_neg, d_pos, pool)
+      ok[0].should eq(123_i128)
+      ok[1].should be_nil
+      ok.release
+
+      d_nonzero = Arrow::Decimal128Array.from_values([1_i128, 0_i128], 10, -30, pool: pool)
+      expect_raises(Arrow::ArithmeticError) { K.add(d_nonzero, d_pos, pool) }
+      d_nonzero.release
+      d_pos.release
+      d_neg.release
+
+      # Precision derivation on mismatched scales: Decimal(5, 0) + Decimal(5, 2) -> 1000 + 0.01 = 1000.01
+      left = Arrow::Decimal128Array.from_values([1000_i128], 5, 0, pool: pool)
+      right = Arrow::Decimal128Array.from_values([1_i128], 5, 2, pool: pool)
+      res = K.add(left, right, pool)
+      res.scale.should eq(2_i8)
+      res.precision.should eq(8_u8)
+      res.format_value(0).should eq("1000.01")
+      res.release
+      right.release
+      left.release
+    end
+  end
+
+  it "supports neg_checked raising ArithmeticError on T::MIN while skipping NULLs" do
+    with_checked_pool do |pool|
+      ok_arr = Arrow::Int8Array.from_nullable([Int8::MAX, nil, -1_i8], pool: pool)
+      res = K.neg_checked(ok_arr, pool)
+      res.to_a.should eq([-127_i8, nil, 1_i8])
+      res.release
+      ok_arr.release
+
+      # Valid T::MIN raises ArithmeticError with zero leaks
+      bad_arr = Arrow::Int64Array.from_nullable([1_i64, Int64::MIN], pool: pool)
+      expect_raises(Arrow::ArithmeticError) { K.neg_checked(bad_arr, pool) }
+      bad_arr.release
+
+      # Null slot containing T::MIN in underlying buffer does not raise
+      buf = Arrow::AlignedBuffer.allocate(2_i64 * sizeof(Int64), pool: pool)
+      ptr = buf.as_ptr(Int64)
+      ptr[0] = Int64::MIN
+      ptr[1] = 5_i64
+      vbm = Arrow::ValidityBitmap.from_bools([false, true], pool: pool)
+      null_min = Arrow::Int64Array.new(buf, 2, vbm)
+      res2 = K.neg_checked(null_min, pool)
+      res2.to_a.should eq([nil, -5_i64])
+      res2.release
+      null_min.release
+    end
+  end
+
+  it "computes deterministic IEEE min/max with NaNs, overflow-checked integer sum, and selection bounds checks" do
+    with_checked_pool do |pool|
+      # Order-independent float NaN handling
+      f1 = Arrow::Float64Array.from_values([Float64::NAN, 1.0, -5.0, 3.0], pool: pool)
+      f2 = Arrow::Float64Array.from_values([1.0, Float64::NAN, 3.0, -5.0], pool: pool)
+      K.min(f1).should eq(-5.0)
+      K.min(f2).should eq(-5.0)
+      K.max(f1).should eq(3.0)
+      K.max(f2).should eq(3.0)
+
+      all_nan = Arrow::Float64Array.from_nullable([nil, Float64::NAN, Float64::NAN], pool: pool)
+      K.min(all_nan).not_nil!.nan?.should be_true
+      K.max(all_nan).not_nil!.nan?.should be_true
+      all_nan.release
+      f2.release
+      f1.release
+
+      # Checked integer sum overflow detection
+      i8_ov = Arrow::Int8Array.from_values([100_i8, 50_i8], pool: pool)
+      expect_raises(Arrow::ArithmeticError) { K.sum(i8_ov) }
+      i8_ov.release
+
+      i64_ov = Arrow::Int64Array.from_values([Int64::MAX, 1_i64], pool: pool)
+      expect_raises(Arrow::ArithmeticError) { K.sum(i64_ov) }
+      i64_ov.release
+
+      u64_ov = Arrow::UInt64Array.from_values([UInt64::MAX, 1_u64], pool: pool)
+      expect_raises(Arrow::ArithmeticError) { K.sum(u64_ov) }
+      u64_ov.release
+
+      # Intermediate exceeds Int8 but final exact sum fits in Int8
+      i8_exact = Arrow::Int8Array.from_values([100_i8, 100_i8, -100_i8], pool: pool)
+      K.sum(i8_exact).should eq(100_i8)
+      i8_exact.release
+
+      # SelectionVector bounds check
+      small = Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)
+      bad_sel = Arrow::SelectionVector.from_indices([0_u32, 2_u32], pool: pool)
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.sum(small, bad_sel) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.min(small, bad_sel) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.max(small, bad_sel) }
+      bad_sel.release
+      small.release
+    end
+  end
+
+  it "handles Kleene boolean ops on sliced bitmaps, short buffers, and all-valid elimination" do
+    with_checked_pool do |pool|
+      # All-valid elimination: false AND null => false (validity becomes nil!)
+      a = Arrow::BooleanArray.from_nullable([false, nil, false, false], pool: pool)
+      b = Arrow::BooleanArray.from_nullable([nil, false, true, false], pool: pool)
+      res = K.and_kleene(a, b, pool)
+      res.validity.should be_nil
+      res.to_a.should eq([false, false, false, false])
+      res.release
+      b.release
+      a.release
+
+      # Sliced bitmaps with unaligned bit_offset across > 64 bits
+      full_a = Arrow::BooleanArray.from_nullable(Array(Bool?).new(140) { |i| i % 3 == 0 ? nil : i.even? }, pool: pool)
+      full_b = Arrow::BooleanArray.from_nullable(Array(Bool?).new(140) { |i| i % 5 == 0 ? nil : (i % 2 == 1) }, pool: pool)
+      sa = full_a.slice(5, 130)
+      sb = full_b.slice(7, 130)
+
+      and_s = K.and_kleene(sa, sb, pool)
+      or_s = K.or_kleene(sa, sb, pool)
+      130.times do |i|
+        av = sa[i]
+        bv = sb[i]
+        exp_and = if av == false || bv == false
+                    false
+                  elsif av.nil? || bv.nil?
+                    nil
+                  else
+                    true
+                  end
+        exp_or = if av == true || bv == true
+                   true
+                 elsif av.nil? || bv.nil?
+                   nil
+                 else
+                   false
+                 end
+        and_s[i].should eq(exp_and)
+        or_s[i].should eq(exp_or)
+      end
+
+      or_s.release
+      and_s.release
+      sb.release
+      sa.release
+      full_b.release
+      full_a.release
+    end
+  end
 end
