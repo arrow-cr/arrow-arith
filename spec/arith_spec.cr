@@ -388,4 +388,53 @@ describe "Arrow Arithmetic, Bitwise, Boolean & Aggregate Kernels" do
       full_a.release
     end
   end
+
+  it "computes multi-word nullable sum/min/max, exact Int64/UInt64 split-sum overflow checks, and word-wise div" do
+    with_checked_pool do |pool|
+      n = 260
+      i64_vals = Array(Int64?).new(n) { |i| i % 7 == 0 ? nil : (i.to_i64 * 1000_i64 - 130_000_i64) }
+      i64_arr = Arrow::Int64Array.from_nullable(i64_vals, pool: pool)
+      non_nil_i64 = i64_vals.compact
+      K.sum(i64_arr).should eq(non_nil_i64.sum)
+      K.min(i64_arr).should eq(non_nil_i64.min)
+      K.max(i64_arr).should eq(non_nil_i64.max)
+      i64_arr.release
+
+      # Edge Int64 values for 32-bit split sum (Int64::MIN + Int64::MAX == -1)
+      edge_i64 = Arrow::Int64Array.from_values([Int64::MIN, Int64::MAX, -1_i64, 1_i64], pool: pool)
+      K.sum(edge_i64).should eq(-1_i64)
+      edge_i64.release
+
+      # Multi-word Float64 nullable sum/min/max + -Infinity vs all-NaN
+      f64_vals = Array(Float64?).new(n) { |i| i % 9 == 0 ? nil : (i == 5 ? Float64::NAN : (i.to_f64 - 100.5)) }
+      f64_arr = Arrow::Float64Array.from_nullable(f64_vals, pool: pool)
+      valid_f64 = f64_vals.compact.reject(&.nan?)
+      K.min(f64_arr).should eq(valid_f64.min)
+      K.max(f64_arr).should eq(valid_f64.max)
+      f64_arr.release
+
+      ninf_arr = Arrow::Float64Array.from_values([Float64::NAN, -Float64::INFINITY, Float64::NAN], pool: pool)
+      K.max(ninf_arr).should eq(-Float64::INFINITY)
+      ninf_arr.release
+
+      pinf_arr = Arrow::Float64Array.from_values([Float64::NAN, Float64::INFINITY, Float64::NAN], pool: pool)
+      K.min(pinf_arr).should eq(Float64::INFINITY)
+      pinf_arr.release
+
+      # Multi-word nullable integer div (including zero in NULL slot)
+      d_a = Arrow::Int64Array.from_nullable(Array(Int64?).new(n) { |i| i % 5 == 0 ? nil : (i.to_i64 * 10_i64) }, pool: pool)
+      d_b = Arrow::Int64Array.from_nullable(Array(Int64?).new(n) { |i| i % 5 == 0 ? 0_i64 : ((i % 7) + 1).to_i64 }, pool: pool)
+      q = K.div(d_a, d_b, pool)
+      n.times do |i|
+        if i % 5 == 0
+          q[i].should be_nil
+        else
+          q[i].should eq((i.to_i64 * 10_i64).unsafe_div(((i % 7) + 1).to_i64))
+        end
+      end
+      q.release
+      d_b.release
+      d_a.release
+    end
+  end
 end

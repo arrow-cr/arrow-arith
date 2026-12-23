@@ -521,31 +521,112 @@ module Arrow
             i += 1
           end
         {% else %}
+          one = T.new(1)
+          zero = T.zero
+          bad = 0_u32
           if valid = out_valid
-            i = 0
-            while i < len
-              if valid.valid?(i)
+            full_words = len >> 6
+            rem = len & 63
+            v_buf = valid.buffer
+            v_ptr = v_buf.data_ptr
+            v_len = v_buf.byte_length
+            v_off = valid.bit_offset.to_i64
+            aligned_v = v_off == 0_i64 && v_len >= full_words.to_i64 * 8_i64 && (v_ptr.address & 7_u64) == 0_u64
+            v_words = aligned_v ? v_buf.as_ptr(UInt64) : Pointer(UInt64).null
+
+            full_words.times do |w|
+              word = aligned_v ? v_words[w] : ValidityBitmap.read_word_at(v_ptr, v_len, v_off + (w.to_i64 << 6))
+              base = w << 6
+              if word == 0_u64
+                AlignedLibC.memset((out_ptr + base).as(Void*), 0, (64_i64 * sizeof(T).to_i64).to_u64)
+              elsif word == UInt64::MAX
+                64.times do |bit|
+                  idx = base + bit
+                  num = l_ptr[idx]
+                  den = r_ptr[idx]
+                  {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
+                    is_bad = (den == zero) || (num == T::MIN && den == T.new(-1))
+                  {% else %}
+                    is_bad = (den == zero)
+                  {% end %}
+                  bad |= is_bad ? 1_u32 : 0_u32
+                  safe_den = is_bad ? one : den
+                  safe_num = is_bad ? zero : num
+                  out_ptr[idx] = safe_num.unsafe_div(safe_den)
+                end
+              else
+                64.times do |bit|
+                  idx = base + bit
+                  is_v = ((word >> bit) & 1_u64) != 0_u64
+                  num = l_ptr[idx]
+                  den = r_ptr[idx]
+                  {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
+                    is_err = (den == zero) || (num == T::MIN && den == T.new(-1))
+                  {% else %}
+                    is_err = (den == zero)
+                  {% end %}
+                  bad |= (is_v && is_err) ? 1_u32 : 0_u32
+                  ok = is_v && !is_err
+                  safe_den = ok ? den : one
+                  safe_num = ok ? num : zero
+                  out_ptr[idx] = safe_num.unsafe_div(safe_den)
+                end
+              end
+            end
+            if rem > 0
+              base = full_words << 6
+              word = ValidityBitmap.read_word_at(v_ptr, v_len, v_off + base.to_i64) & ((1_u64 << rem) - 1_u64)
+              rem.times do |bit|
+                idx = base + bit
+                is_v = ((word >> bit) & 1_u64) != 0_u64
+                num = l_ptr[idx]
+                den = r_ptr[idx]
+                {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
+                  is_err = (den == zero) || (num == T::MIN && den == T.new(-1))
+                {% else %}
+                  is_err = (den == zero)
+                {% end %}
+                bad |= (is_v && is_err) ? 1_u32 : 0_u32
+                ok = is_v && !is_err
+                safe_den = ok ? den : one
+                safe_num = ok ? num : zero
+                out_ptr[idx] = safe_num.unsafe_div(safe_den)
+              end
+            end
+            if bad != 0_u32
+              len.times do |i|
+                next unless valid.valid?(i)
                 denom = r_ptr[i]
                 raise ArithmeticError.new("Division by zero at row #{i}") if denom == 0
                 {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
                   raise ArithmeticError.new("Integer division overflow at row #{i}") if l_ptr[i] == T::MIN && denom == -1
                 {% end %}
-                out_ptr[i] = l_ptr[i].unsafe_div(denom)
-              else
-                out_ptr[i] = T.zero
               end
-              i += 1
             end
           else
             i = 0
             while i < len
-              denom = r_ptr[i]
-              raise ArithmeticError.new("Division by zero at row #{i}") if denom == 0
+              num = l_ptr[i]
+              den = r_ptr[i]
               {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
-                raise ArithmeticError.new("Integer division overflow at row #{i}") if l_ptr[i] == T::MIN && denom == -1
+                is_bad = (den == zero) || (num == T::MIN && den == T.new(-1))
+              {% else %}
+                is_bad = (den == zero)
               {% end %}
-              out_ptr[i] = l_ptr[i].unsafe_div(denom)
+              bad |= is_bad ? 1_u32 : 0_u32
+              safe_den = is_bad ? one : den
+              safe_num = is_bad ? zero : num
+              out_ptr[i] = safe_num.unsafe_div(safe_den)
               i += 1
+            end
+            if bad != 0_u32
+              len.times do |i|
+                denom = r_ptr[i]
+                raise ArithmeticError.new("Division by zero at row #{i}") if denom == 0
+                {% if T == Int8 || T == Int16 || T == Int32 || T == Int64 %}
+                  raise ArithmeticError.new("Integer division overflow at row #{i}") if l_ptr[i] == T::MIN && denom == -1
+                {% end %}
+              end
             end
           end
         {% end %}

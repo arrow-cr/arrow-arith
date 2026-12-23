@@ -37,7 +37,7 @@ module Arrow
         out_valid = valid_buf.as_ptr(UInt64)
         full_words = len >> 6
         rem = len & 63
-        all_valid = true
+        all_valid_acc = UInt64::MAX
 
         lv_buf = left.values.buffer
         rv_buf = right.values.buffer
@@ -61,16 +61,30 @@ module Arrow
           ln_w = ln_buf.try(&.as_ptr(UInt64))
           rn_w = rn_buf.try(&.as_ptr(UInt64))
 
-          full_words.times do |w|
-            av = lv_w[w]
-            bv = rv_w[w]
-            an = ln_w ? ln_w[w] : UInt64::MAX
-            bn = rn_w ? rn_w[w] : UInt64::MAX
+          if ln_w && rn_w
+            full_words.times do |w|
+              av = lv_w[w]
+              bv = rv_w[w]
+              an = ln_w[w]
+              bn = rn_w[w]
 
-            ov = (an & bn) | (an & ~av) | (bn & ~bv)
-            out_valid[w] = ov
-            out_val[w] = (an & av) & (bn & bv)
-            all_valid = false if ov != UInt64::MAX
+              ov = (an & bn) | (an & ~av) | (bn & ~bv)
+              out_valid[w] = ov
+              out_val[w] = (an & av) & (bn & bv)
+              all_valid_acc &= ov
+            end
+          else
+            full_words.times do |w|
+              av = lv_w[w]
+              bv = rv_w[w]
+              an = ln_w ? ln_w[w] : UInt64::MAX
+              bn = rn_w ? rn_w[w] : UInt64::MAX
+
+              ov = (an & bn) | (an & ~av) | (bn & ~bv)
+              out_valid[w] = ov
+              out_val[w] = (an & av) & (bn & bv)
+              all_valid_acc &= ov
+            end
           end
 
           if rem > 0
@@ -83,7 +97,7 @@ module Arrow
             ov = ((an & bn) | (an & ~av) | (bn & ~bv)) & mask
             out_valid[w] = ov
             out_val[w] = ((an & av) & (bn & bv)) & mask
-            all_valid = false if ov != mask
+            all_valid_acc &= (ov | ~mask)
           end
         else
           # Word-wise safe fallback for arbitrary bit offsets or short buffers
@@ -110,7 +124,7 @@ module Arrow
             ov = (an & bn) | (an & ~av) | (bn & ~bv)
             out_valid[w] = ov
             out_val[w] = (an & av) & (bn & bv)
-            all_valid = false if ov != UInt64::MAX
+            all_valid_acc &= ov
           end
 
           if rem > 0
@@ -123,11 +137,11 @@ module Arrow
             ov = ((an & bn) | (an & ~av) | (bn & ~bv)) & mask
             out_valid[full_words] = ov
             out_val[full_words] = ((an & av) & (bn & bv)) & mask
-            all_valid = false if ov != mask
+            all_valid_acc &= (ov | ~mask)
           end
         end
 
-        if all_valid
+        if all_valid_acc == UInt64::MAX
           valid_buf.release
           valid_buf = nil
         else
@@ -182,7 +196,7 @@ module Arrow
         out_valid = valid_buf.as_ptr(UInt64)
         full_words = len >> 6
         rem = len & 63
-        all_valid = true
+        all_valid_acc = UInt64::MAX
 
         lv_buf = left.values.buffer
         rv_buf = right.values.buffer
@@ -206,18 +220,34 @@ module Arrow
           ln_w = ln_buf.try(&.as_ptr(UInt64))
           rn_w = rn_buf.try(&.as_ptr(UInt64))
 
-          full_words.times do |w|
-            av = lv_w[w]
-            bv = rv_w[w]
-            an = ln_w ? ln_w[w] : UInt64::MAX
-            bn = rn_w ? rn_w[w] : UInt64::MAX
+          if ln_w && rn_w
+            full_words.times do |w|
+              av = lv_w[w]
+              bv = rv_w[w]
+              an = ln_w[w]
+              bn = rn_w[w]
 
-            a_true = an & av
-            b_true = bn & bv
-            ov = (an & bn) | a_true | b_true
-            out_valid[w] = ov
-            out_val[w] = a_true | b_true
-            all_valid = false if ov != UInt64::MAX
+              a_true = an & av
+              b_true = bn & bv
+              ov = (an & bn) | a_true | b_true
+              out_valid[w] = ov
+              out_val[w] = a_true | b_true
+              all_valid_acc &= ov
+            end
+          else
+            full_words.times do |w|
+              av = lv_w[w]
+              bv = rv_w[w]
+              an = ln_w ? ln_w[w] : UInt64::MAX
+              bn = rn_w ? rn_w[w] : UInt64::MAX
+
+              a_true = an & av
+              b_true = bn & bv
+              ov = (an & bn) | a_true | b_true
+              out_valid[w] = ov
+              out_val[w] = a_true | b_true
+              all_valid_acc &= ov
+            end
           end
 
           if rem > 0
@@ -232,7 +262,7 @@ module Arrow
             ov = ((an & bn) | a_true | b_true) & mask
             out_valid[w] = ov
             out_val[w] = (a_true | b_true) & mask
-            all_valid = false if ov != mask
+            all_valid_acc &= (ov | ~mask)
           end
         else
           lv_ptr = lv_buf.data_ptr
@@ -260,7 +290,7 @@ module Arrow
             ov = (an & bn) | a_true | b_true
             out_valid[w] = ov
             out_val[w] = a_true | b_true
-            all_valid = false if ov != UInt64::MAX
+            all_valid_acc &= ov
           end
 
           if rem > 0
@@ -275,11 +305,11 @@ module Arrow
             ov = ((an & bn) | a_true | b_true) & mask
             out_valid[full_words] = ov
             out_val[full_words] = (a_true | b_true) & mask
-            all_valid = false if ov != mask
+            all_valid_acc &= (ov | ~mask)
           end
         end
 
-        if all_valid
+        if all_valid_acc == UInt64::MAX
           valid_buf.release
           valid_buf = nil
         else
