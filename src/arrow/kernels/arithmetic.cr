@@ -9,6 +9,17 @@ module Arrow
     fun fmodf(x : Float32, y : Float32) : Float32
   end
 
+  # Vectorized arithmetic, bitwise, `Decimal128`, three-valued Kleene boolean,
+  # and aggregate (`sum`, `min`, `max`) compute kernels over Arrow arrays.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # a = Arrow::Int64Array.from_values([2_i64, 4_i64, 6_i64], pool: pool)
+  # scaled = Arrow::Kernels.mul_scalar(a, 10_i64, pool: pool)
+  # Arrow::Kernels.sum(scaled) # => 120_i64
+  # scaled.release
+  # a.release
+  # ```
   module Kernels
     extend self
 
@@ -925,6 +936,7 @@ module Arrow
     # Bitwise Integer Kernels
     # ------------------------------------------------------------------
 
+    # Vectorized element-wise bitwise AND (`left & right`) for integer arrays.
     def bit_and(
       left : PrimitiveArray(T),
       right : PrimitiveArray(T),
@@ -956,6 +968,7 @@ module Arrow
       {% end %}
     end
 
+    # Vectorized element-wise bitwise OR (`left | right`) for integer arrays.
     def bit_or(
       left : PrimitiveArray(T),
       right : PrimitiveArray(T),
@@ -987,6 +1000,7 @@ module Arrow
       {% end %}
     end
 
+    # Vectorized element-wise bitwise XOR (`left ^ right`) for integer arrays.
     def bit_xor(
       left : PrimitiveArray(T),
       right : PrimitiveArray(T),
@@ -1018,6 +1032,8 @@ module Arrow
       {% end %}
     end
 
+    # Vectorized element-wise bitwise left shift (`left << right`) for integer arrays.
+    # Raises `Arrow::ArithmeticError` on negative shift counts.
     def shl(
       left : PrimitiveArray(T),
       right : PrimitiveArray(T),
@@ -1077,6 +1093,9 @@ module Arrow
       {% end %}
     end
 
+    # Vectorized element-wise bitwise right shift (`left >> right`) for integer arrays
+    # (arithmetic shift for signed integers, logical shift for unsigned integers).
+    # Raises `Arrow::ArithmeticError` on negative shift counts.
     def shr(
       left : PrimitiveArray(T),
       right : PrimitiveArray(T),
@@ -1144,6 +1163,7 @@ module Arrow
     # Decimal128 Arithmetic Kernels
     # ------------------------------------------------------------------
 
+    # Element-wise checked `Decimal128` addition (aligning differing scales automatically).
     def add(
       left : Decimal128Array,
       right : Decimal128Array,
@@ -1152,6 +1172,7 @@ module Arrow
       decimal128_add_sub(left, right, subtract: false, pool: pool)
     end
 
+    # Element-wise checked `Decimal128` subtraction (aligning differing scales automatically).
     def sub(
       left : Decimal128Array,
       right : Decimal128Array,
@@ -1160,6 +1181,7 @@ module Arrow
       decimal128_add_sub(left, right, subtract: true, pool: pool)
     end
 
+    # Element-wise checked `Decimal128` unary negation.
     def neg(
       input : Decimal128Array,
       pool : MemoryPool = MemoryPool.default,
@@ -1204,6 +1226,7 @@ module Arrow
       end
     end
 
+    # Element-wise checked `Decimal128` multiplication.
     def mul(
       left : Decimal128Array,
       right : Decimal128Array,
@@ -1268,6 +1291,7 @@ module Arrow
       end
     end
 
+    # Element-wise checked `Decimal128` division (raises `ArithmeticError` on division by zero or overflow).
     def div(
       left : Decimal128Array,
       right : Decimal128Array,
