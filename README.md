@@ -18,7 +18,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-arith:
     github: arrow-cr/arrow-arith
-    branch: main
+    version: ~> 1.0.0
 ```
 
 ## Quick Example
