@@ -4,14 +4,59 @@ module Arrow
   module Kernels
     extend self
 
+    # Pairwise summation of 64-row block sums, accumulated in `Float64`: the
+    # rounding error grows with log2(rows) instead of the row count.
+    private struct PairwiseSum
+      def initialize
+        @levels = StaticArray(Float64, 32).new(0.0)
+        @blocks = 0_u32
+      end
+
+      # Adds one block sum, merging equal-sized partial sums like a binary counter.
+      @[AlwaysInline]
+      def add(block : Float64) : Nil
+        level = 0
+        pending = @blocks
+        while pending & 1_u32 != 0_u32
+          block += @levels.to_unsafe[level]
+          pending >>= 1
+          level += 1
+        end
+        @levels.to_unsafe[level] = block
+        @blocks &+= 1_u32
+      end
+
+      # Returns the sum of all added blocks.
+      def total : Float64
+        acc = 0.0
+        32.times { |level| acc += @levels.to_unsafe[level] if @blocks.bit(level) == 1 }
+        acc
+      end
+    end
+
     # Vectorized sum reduction (honors optional `SelectionVector`).
     # Returns `nil` when all active rows are null (SQL SUM semantics).
-    # For integer types, uses widened accumulation and raises `Arrow::ArithmeticError`
-    # if the exact sum overflows `T` (never silently wraps).
+    #
+    # The total has the widest type of its kind, so narrow columns do not overflow:
+    # `Int64` for signed integers, `UInt64` for unsigned ones and `Float64` for floats.
+    # A total that does not fit 64 bits raises `Arrow::ArithmeticError` (it is
+    # accumulated exactly and never wraps). Floats use pairwise summation.
+    #
+    # Only the storage counts here: totals of decimals are unscaled, at the scale of the
+    # column, and `Decimal256` gives `Int256`. `.aggregate` returns a typed total with
+    # room for more digits. A timestamp, date or time has no sum and raises
+    # `Arrow::TypeError`.
     def sum(
       array : PrimitiveArray(T),
       selection : SelectionVector? = nil,
-    ) : T? forall T
+    ) forall T
+      type = array.data_type
+      raise TypeError.new("sum is not defined for #{type}") if type.temporal? && !type.kind.duration?
+      {% if T == Float16 %}
+        return sum_float16(array, selection)
+      {% elsif T == Int256 %}
+        return sum_int256(array, selection)
+      {% end %}
       slice = array.to_slice
       ptr = slice.to_unsafe
       arr_len = array.length
@@ -24,27 +69,31 @@ module Arrow
         return nil if len == 0
 
         {% if T == Float32 || T == Float64 %}
-          acc = T.zero
-          if valid
-            seen = false
-            i = 0
-            while i < len
-              idx = sel_ptr[i].to_i32
-              if valid.valid?(idx)
-                acc += ptr[idx]
-                seen = true
+          acc = PairwiseSum.new
+          seen = false
+          i = 0
+          while i < len
+            stop = Math.min(len, i + 64)
+            block = 0.0
+            if valid
+              while i < stop
+                idx = sel_ptr[i].to_i32
+                if valid.valid?(idx)
+                  block += ptr[idx]
+                  seen = true
+                end
+                i += 1
               end
-              i += 1
+            else
+              seen = true
+              while i < stop
+                block += ptr[sel_ptr[i]]
+                i += 1
+              end
             end
-            seen ? acc : nil
-          else
-            i = 0
-            while i < len
-              acc += ptr[sel_ptr[i]]
-              i += 1
-            end
-            acc
+            acc.add(block)
           end
+          seen ? acc.total : nil
         {% elsif T == Int8 || T == Int16 || T == Int32 %}
           acc = 0_i64
           if valid
@@ -66,10 +115,7 @@ module Arrow
               i += 1
             end
           end
-          if acc < T::MIN.to_i64 || acc > T::MAX.to_i64
-            raise ArithmeticError.new("Integer overflow in sum(#{T}): #{acc}")
-          end
-          T.new!(acc)
+          acc
         {% elsif T == UInt8 || T == UInt16 || T == UInt32 %}
           acc = 0_u64
           if valid
@@ -91,10 +137,7 @@ module Arrow
               i += 1
             end
           end
-          if acc > T::MAX.to_u64
-            raise ArithmeticError.new("Integer overflow in sum(#{T}): #{acc}")
-          end
-          T.new!(acc)
+          acc
         {% elsif T == Int64 %}
           acc = 0_i128
           if valid
@@ -162,24 +205,18 @@ module Arrow
             aligned_v = v_off == 0_i64 && v_len >= full_words.to_i64 * 8_i64 && (v_ptr.address & 7_u64) == 0_u64
             v_words = aligned_v ? v_buf.as_ptr(UInt64) : Pointer(UInt64).null
 
-            s0 = T.zero
-            s1 = T.zero
-            s2 = T.zero
-            s3 = T.zero
+            acc = PairwiseSum.new
             full_words.times do |w|
               word = aligned_v ? v_words[w] : ValidityBitmap.read_word_at(v_ptr, v_len, v_off + (w.to_i64 << 6))
               next if word == 0_u64
               base = w << 6
               if word == UInt64::MAX
-                b = 0
-                while b < 64
-                  s0 += ptr[base + b]
-                  s1 += ptr[base + b + 1]
-                  s2 += ptr[base + b + 2]
-                  s3 += ptr[base + b + 3]
-                  b += 4
-                end
+                acc.add(sum_float_block(ptr + base))
               else
+                s0 = 0.0
+                s1 = 0.0
+                s2 = 0.0
+                s3 = 0.0
                 b = 0
                 while b < 64
                   s0 += ((word >> b) & 1_u64) != 0_u64 ? ptr[base + b] : T.zero
@@ -188,24 +225,33 @@ module Arrow
                   s3 += ((word >> (b + 3)) & 1_u64) != 0_u64 ? ptr[base + b + 3] : T.zero
                   b += 4
                 end
+                acc.add((s0 + s1) + (s2 + s3))
               end
             end
             if rem > 0
               base = full_words << 6
               word = ValidityBitmap.read_word_at(v_ptr, v_len, v_off + base.to_i64) & ((1_u64 << rem) - 1_u64)
+              block = 0.0
               rem.times do |bit|
-                s0 += ((word >> bit) & 1_u64) != 0_u64 ? ptr[base + bit] : T.zero
+                block += ((word >> bit) & 1_u64) != 0_u64 ? ptr[base + bit] : T.zero
               end
+              acc.add(block)
             end
-            (s0 + s1) + (s2 + s3)
+            acc.total
           else
-            acc = T.zero
+            acc = PairwiseSum.new
             i = 0
+            while i <= len - 64
+              acc.add(sum_float_block(ptr + i))
+              i += 64
+            end
+            block = 0.0
             while i < len
-              acc += ptr[i]
+              block += ptr[i]
               i += 1
             end
-            acc
+            acc.add(block)
+            acc.total
           end
         {% elsif T == Int8 || T == Int16 || T == Int32 %}
           acc = 0_i64
@@ -248,10 +294,7 @@ module Arrow
               i += 1
             end
           end
-          if acc < T::MIN.to_i64 || acc > T::MAX.to_i64
-            raise ArithmeticError.new("Integer overflow in sum(#{T}): #{acc}")
-          end
-          T.new!(acc)
+          acc
         {% elsif T == UInt8 || T == UInt16 || T == UInt32 %}
           acc = 0_u64
           if valid
@@ -293,10 +336,7 @@ module Arrow
               i += 1
             end
           end
-          if acc > T::MAX.to_u64
-            raise ArithmeticError.new("Integer overflow in sum(#{T}): #{acc}")
-          end
-          T.new!(acc)
+          acc
         {% elsif T == Int64 %}
           # Exact overflow-free 32-bit split sum: x = (hi << 32) + lo where
           # lo in [0, 2^32-1] and hi in [-2^31, 2^31-1]. For len <= Int32::MAX,
@@ -417,6 +457,8 @@ module Arrow
           acc.to_u64!
         {% end %}
       end
+    ensure
+      Arrow.keep_alive(array, selection)
     end
 
     # Vectorized min reduction (honors optional `SelectionVector`).
@@ -427,6 +469,14 @@ module Arrow
       array : PrimitiveArray(T),
       selection : SelectionVector? = nil,
     ) : T? forall T
+      {% if T == Float16 || T == Int256 %}
+        best = nil.as(T?)
+        each_active_row(array, selection) do |row|
+          value = array.raw_value(row)
+          best = value if best.nil? || value < best {% if T == Float16 %} || best.nan? {% end %}
+        end
+        best
+      {% else %}
       slice = array.to_slice
       ptr = slice.to_unsafe
       arr_len = array.length
@@ -696,6 +746,9 @@ module Arrow
           end
         {% end %}
       end
+      {% end %}
+    ensure
+      Arrow.keep_alive(selection, array)
     end
 
     # Vectorized max reduction (honors optional `SelectionVector`).
@@ -706,6 +759,14 @@ module Arrow
       array : PrimitiveArray(T),
       selection : SelectionVector? = nil,
     ) : T? forall T
+      {% if T == Float16 || T == Int256 %}
+        best = nil.as(T?)
+        each_active_row(array, selection) do |row|
+          value = array.raw_value(row)
+          best = value if best.nil? || value > best {% if T == Float16 %} || best.nan? {% end %}
+        end
+        best
+      {% else %}
       slice = array.to_slice
       ptr = slice.to_unsafe
       arr_len = array.length
@@ -975,6 +1036,135 @@ module Arrow
           end
         {% end %}
       end
+      {% end %}
+    ensure
+      Arrow.keep_alive(selection, array)
+    end
+
+    # Sum of the unscaled values of a `Decimal128` column, at the scale of the column;
+    # `nil` when all active rows are null. The matching type is `Decimal128(38, scale)`.
+    #
+    # Accumulates exactly and raises `Arrow::ArithmeticError` only if the total itself
+    # needs more than 38 digits.
+    def sum(array : Decimal128Array, selection : SelectionVector? = nil) : Int128?
+      low = 0_u128
+      high = 0_i128
+      seen = false
+      each_active_decimal(array, selection) do |value|
+        seen = true
+        low &+= value.to_u128! & UInt64::MAX
+        high &+= value >> 64
+      end
+      return nil unless seen
+      high &+= (low >> 64).to_i128!
+      if Int64::MIN <= high <= Int64::MAX
+        total = (high << 64) | (low & UInt64::MAX).to_i128!
+        return total if decimal128_magnitude(total) < Decimal128Array::POW10_U128[38]
+      end
+      raise ArithmeticError.new("Decimal128 overflow in sum: the total exceeds 38 digits")
+    ensure
+      Arrow.keep_alive(selection)
+    end
+
+    # Smallest unscaled value of a `Decimal128` column; `nil` when all active rows are null.
+    def min(array : Decimal128Array, selection : SelectionVector? = nil) : Int128?
+      best : Int128? = nil
+      each_active_decimal(array, selection) { |value| best = value if best.nil? || value < best }
+      best
+    ensure
+      Arrow.keep_alive(selection)
+    end
+
+    # Largest unscaled value of a `Decimal128` column; `nil` when all active rows are null.
+    def max(array : Decimal128Array, selection : SelectionVector? = nil) : Int128?
+      best : Int128? = nil
+      each_active_decimal(array, selection) { |value| best = value if best.nil? || value > best }
+      best
+    ensure
+      Arrow.keep_alive(selection)
+    end
+
+    @[AlwaysInline]
+    private def each_active_decimal(array : Decimal128Array, selection : SelectionVector?, & : Int128 ->) : Nil
+      values = array.to_slice.to_unsafe
+      each_active_row(array, selection) { |row| yield values[row] }
+    ensure
+      Arrow.keep_alive(array, selection)
+    end
+
+    # Yields the valid rows of a column, or those of the selection.
+    @[AlwaysInline]
+    private def each_active_row(array : ColumnArray, selection : SelectionVector?, & : Int32 ->) : Nil
+      validity = array.null_count > 0 ? array.validity : nil
+      count = array.length
+      rows = Pointer(UInt32).null
+      if selection
+        validate_agg_selection!(selection, count)
+        count = selection.length
+        rows = selection.indices_ptr
+      end
+      i = 0
+      while i < count
+        row = rows.null? ? i : rows[i].to_i32!
+        yield row if validity.nil? || validity.valid?(row)
+        i &+= 1
+      end
+    ensure
+      Arrow.keep_alive(selection)
+    end
+
+    private def sum_float16(array : Float16Array, selection : SelectionVector?) : Float64?
+      total = PairwiseSum.new
+      seen = 0
+      block = 0.0
+      each_active_row(array, selection) do |row|
+        block += array.raw_value(row).to_f64
+        seen &+= 1
+        if seen & 63 == 0
+          total.add(block)
+          block = 0.0
+        end
+      end
+      return nil if seen == 0
+      total.add(block)
+      total.total
+    end
+
+    # Partial sums stay below 2^31 * 2^255, so counting carries out of 256 bits is enough
+    # to tell whether the total fits, whatever the order of the values.
+    private def sum_int256(array : Int256Array, selection : SelectionVector?) : Int256?
+      total = Int256.zero
+      carries = 0
+      seen = false
+      each_active_row(array, selection) do |row|
+        value = array.raw_value(row)
+        sum = total &+ value
+        if total.negative? == value.negative? && sum.negative? != total.negative?
+          carries += value.negative? ? -1 : 1
+        end
+        total = sum
+        seen = true
+      end
+      return nil unless seen
+      limit = Int256.pow10(76)
+      return total if carries == 0 && total < limit && total > limit.wrapping_negate
+      raise ArithmeticError.new("Decimal256 overflow in sum: the total exceeds 76 digits")
+    end
+
+    # Sums 64 consecutive values with 16 independent accumulators (auto-vectorized).
+    @[AlwaysInline]
+    private def sum_float_block(ptr : Pointer(T)) : Float64 forall T
+      lanes = StaticArray(Float64, 16).new(0.0)
+      acc = lanes.to_unsafe
+      4.times do |row|
+        16.times { |lane| acc[lane] += ptr[(row << 4) + lane] }
+      end
+      width = 8
+      while width > 0
+        width.times { |lane| acc[lane] += acc[lane + width] }
+        width >>= 1
+      end
+      acc[0]
     end
 
     private def validate_agg_selection!(sel : SelectionVector, array_len : Int32) : Nil
@@ -997,6 +1187,8 @@ module Arrow
         end
         i += 1
       end
+    ensure
+      Arrow.keep_alive(sel)
     end
   end
 end

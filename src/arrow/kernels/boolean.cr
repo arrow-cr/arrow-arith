@@ -162,6 +162,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left, right)
     end
 
     # SQL three-valued Kleene OR (word-wise branchless over 64 rows per iteration):
@@ -330,6 +332,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left, right)
     end
 
     # SQL three-valued NOT (`NOT null => null`).

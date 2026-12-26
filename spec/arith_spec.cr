@@ -310,10 +310,10 @@ describe "Arrow Arithmetic, Bitwise, Boolean & Aggregate Kernels" do
       f2.release
       f1.release
 
-      # Checked integer sum overflow detection
-      i8_ov = Arrow::Int8Array.from_values([100_i8, 50_i8], pool: pool)
-      expect_raises(Arrow::ArithmeticError) { K.sum(i8_ov) }
-      i8_ov.release
+      # Narrow integers sum in 64 bits
+      i8_wide = Arrow::Int8Array.from_values([100_i8, 50_i8], pool: pool)
+      K.sum(i8_wide).should eq(150_i64)
+      i8_wide.release
 
       i64_ov = Arrow::Int64Array.from_values([Int64::MAX, 1_i64], pool: pool)
       expect_raises(Arrow::ArithmeticError) { K.sum(i64_ov) }
@@ -435,6 +435,70 @@ describe "Arrow Arithmetic, Bitwise, Boolean & Aggregate Kernels" do
       q.release
       d_b.release
       d_a.release
+    end
+  end
+
+  it "converts operands with different time units exactly instead of mixing raw ticks" do
+    with_checked_pool do |pool|
+      typed = ->(value : Int64, type : Arrow::DataType) do
+        raw = Arrow::Int64Array.from_values([value], pool: pool)
+        Arrow::Int64Array.new(raw.values, 1, nil, type)
+      end
+      sec = typed.call(1_i64, Arrow::DataType.timestamp(Arrow::TimeUnit::Second))
+      ms = typed.call(500_i64, Arrow::DataType.duration(Arrow::TimeUnit::Millisecond))
+
+      {
+        K.add(sec, ms, pool)         => 1500_i64,
+        K.sub(sec, ms, pool)         => 500_i64,
+        K.add_checked(sec, ms, pool) => 1500_i64,
+        K.sub_checked(sec, ms, pool) => 500_i64,
+      }.each do |got, want|
+        got.to_a.should eq([want])
+        got.data_type.should eq(Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond))
+        got.release
+      end
+      expect_raises(Arrow::TypeError, /not defined/) { K.div(sec, ms, pool) }
+      expect_raises(Arrow::TypeError, /not defined/) { K.rem(sec, ms, pool) }
+
+      # Same unit, or a plain integer operand, keeps the type of the timestamp.
+      two = typed.call(2_i64, Arrow::DataType.duration(Arrow::TimeUnit::Second))
+      raw = typed.call(3_i64, Arrow::DataType.int64)
+      [two, raw].each do |other|
+        sum = K.add(sec, other, pool)
+        sum.to_a.should eq([1_i64 + other[0].not_nil!])
+        sum.data_type.should eq(sec.data_type)
+        sum.release
+      end
+
+      [sec, ms, two, raw].each(&.release)
+    end
+  end
+
+  it "keeps float sums accurate over many rows (dense, nullable, sliced and selected)" do
+    with_checked_pool do |pool|
+      n = 1_000_000
+      f32 = Arrow::Float32Array.from_values(Array.new(n, 0.1_f32), pool: pool)
+      f64 = Arrow::Float64Array.from_values(Array.new(n, 0.1), pool: pool)
+      f32_nulls = Arrow::Float32Array.from_nullable(Array(Float32?).new(n) { |i| i % 4 == 0 ? nil : 0.1_f32 }, pool: pool)
+      sliced = f32_nulls.slice(3, n - 3).as(Arrow::Float32Array)
+      all = Arrow::SelectionVector.from_indices(Array(UInt32).new(n, &.to_u32), pool: pool)
+
+      K.sum(f32).not_nil!.should be_close(100_000.0_f32, 0.01)
+      K.sum(f32, all).not_nil!.should be_close(100_000.0_f32, 0.01)
+      K.sum(f32_nulls).not_nil!.should be_close(75_000.0_f32, 0.01)
+      K.sum(f32_nulls, all).not_nil!.should be_close(75_000.0_f32, 0.01)
+      # The slice drops rows 0..2, two of which are valid.
+      K.sum(sliced).not_nil!.should be_close(74_999.8_f32, 0.01)
+      K.sum(f64).not_nil!.should be_close(100_000.0, 1e-9)
+      K.sum(f64, all).not_nil!.should be_close(100_000.0, 1e-9)
+
+      inf = Arrow::Float64Array.from_values(Array.new(200) { |i| i == 70 ? Float64::INFINITY : 1.0 }, pool: pool)
+      nan = Arrow::Float64Array.from_values(Array.new(200) { |i| i == 199 ? Float64::NAN : 1.0 }, pool: pool)
+      K.sum(inf).should eq(Float64::INFINITY)
+      K.sum(nan).not_nil!.nan?.should be_true
+
+      all.release
+      [sliced, f32, f64, f32_nulls, inf, nan].each(&.release)
     end
   end
 end
